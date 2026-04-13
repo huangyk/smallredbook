@@ -1,0 +1,300 @@
+#coding:gbk
+"""
+QMT 网格交易策略
+适合：
+1）回测截图
+2）完整逻辑
+3）后续继续扩展成 ETF 网格 / A股网格
+
+注意：
+- 本代码是学习示意，不构成投资建议
+- 默认按“主图标的”运行
+- 回测建议用副图模式
+"""
+
+# =========================
+# 全局参数区
+# =========================
+G = {
+    "stock": "",                  # 交易标的，默认取主图
+    "account_id": "testaccID",    # 回测可随便写；实盘请改成你的账号
+    "bar_period": "1m",           # 网格判断周期：1m / 5m / 1d
+    "base_price": 0.0,            # 中轴价格，0表示启动时自动取最新价
+    "grid_step": 0.02,            # 格距：2%
+    "grid_num": 6,                # 上下各6格
+    "trade_unit": 100,            # 每次买卖股数（A股一般100的整数倍）
+    "max_position": 600,          # 最大持仓
+    "stop_loss_ratio": 0.05,      # 跌破下边界后，再额外-5%触发止损
+    "paused": False,              # 是否暂停策略
+    "last_grid_index": 0,         # 上一时刻所在网格
+    "upper_bound": 0.0,           # 上边界
+    "lower_bound": 0.0,           # 下边界
+    "stop_loss_line": 0.0,        # 止损线
+}
+
+
+# =========================
+# 工具函数
+# =========================
+def log(msg):
+    print("[GRID] %s" % msg)
+
+
+def get_now_price(C, stock_code):
+    """
+    取最新价格
+    回测时用 subscribe=False 读本地历史数据
+    实盘时可保持 subscribe=True
+    """
+    subscribe_flag = False if getattr(C, "do_back_test", False) else True
+
+    data = C.get_market_data_ex(
+        fields=["close"],
+        stock_code=[stock_code],
+        period=G["bar_period"],
+        start_time="",
+        end_time="",
+        count=2,
+        dividend_type="none",
+        fill_data=True,
+        subscribe=subscribe_flag
+    )
+
+    if stock_code not in data:
+        return None
+
+    kline = data[stock_code]
+    if kline is None or len(kline) == 0:
+        return None
+
+    close_list = list(kline["close"])
+    if len(close_list) == 0:
+        return None
+
+    return float(close_list[-1])
+
+
+def get_available_cash(account_id):
+    """
+    获取可用资金
+    """
+    cash = 0.0
+    try:
+        acc_list = get_trade_detail_data(account_id, "stock", "account")
+        for acc in acc_list:
+            cash = float(acc.m_dAvailable)
+    except Exception as e:
+        log("读取账户资金失败：%s" % str(e))
+    return cash
+
+
+def get_position_volume(account_id, stock_code):
+    """
+    获取当前持仓股数
+    """
+    volume = 0
+    try:
+        pos_list = get_trade_detail_data(account_id, "stock", "position")
+        for pos in pos_list:
+            code = pos.m_strInstrumentID + "." + pos.m_strExchangeID
+            if code == stock_code:
+                volume = int(pos.m_nVolume)
+                break
+    except Exception as e:
+        log("读取持仓失败：%s" % str(e))
+    return volume
+
+
+def calc_grid_index(price):
+    """
+    根据当前价格计算落在哪一层网格
+    中轴 = 0
+    上一格 = 1
+    下一格 = -1
+    """
+    if G["base_price"] <= 0:
+        return 0
+
+    diff_pct = (price - G["base_price"]) / G["base_price"]
+
+    if diff_pct >= 0:
+        return int(diff_pct / G["grid_step"])
+    else:
+        return -int(abs(diff_pct) / G["grid_step"])
+
+
+def init_grid_by_price(price):
+    """
+    用当前价格初始化网格
+    """
+    G["base_price"] = float(price)
+    G["upper_bound"] = G["base_price"] * (1 + G["grid_step"] * G["grid_num"])
+    G["lower_bound"] = G["base_price"] * (1 - G["grid_step"] * G["grid_num"])
+    G["stop_loss_line"] = G["lower_bound"] * (1 - G["stop_loss_ratio"])
+    G["last_grid_index"] = 0
+    G["paused"] = False
+
+    log("初始化网格完成")
+    log("标的: %s" % G["stock"])
+    log("中轴价格: %.3f" % G["base_price"])
+    log("上边界: %.3f" % G["upper_bound"])
+    log("下边界: %.3f" % G["lower_bound"])
+    log("止损线: %.3f" % G["stop_loss_line"])
+
+
+def buy_stock(C, stock_code, volume):
+    """
+    买入
+    """
+    if volume <= 0:
+        return
+
+    # 这里沿用官方示例风格
+    passorder(23, 1101, G["account_id"], stock_code, 5, -1, volume, C)
+    log("买入 %s，数量=%s" % (stock_code, volume))
+
+
+def sell_stock(C, stock_code, volume):
+    """
+    卖出
+    """
+    if volume <= 0:
+        return
+
+    passorder(24, 1101, G["account_id"], stock_code, 5, -1, volume, C)
+    log("卖出 %s，数量=%s" % (stock_code, volume))
+
+
+def sell_all(C, stock_code):
+    """
+    全部卖出
+    """
+    pos = get_position_volume(G["account_id"], stock_code)
+    if pos > 0:
+        sell_stock(C, stock_code, pos)
+
+
+# =========================
+# QMT 生命周期函数
+# =========================
+def init(C):
+    """
+    初始化
+    """
+    # 默认取主图品种
+    G["stock"] = C.stockcode + "." + C.market
+
+    # 你也可以写死某只ETF，例如：
+    # G["stock"] = "510300.SH"
+
+    # 如果你是在交易模型界面实盘运行，也可以在这里 set_account
+    # C.set_account("你的实盘账号")
+
+    log("策略启动")
+    log("当前标的: %s" % G["stock"])
+    log("周期: %s" % G["bar_period"])
+
+
+def after_init(C):
+    """
+    初始化后执行一次
+    这里做一次网格初始化
+    """
+    price = get_now_price(C, G["stock"])
+    if price is None:
+        log("初始化失败：未取到价格")
+        return
+
+    if G["base_price"] <= 0:
+        init_grid_by_price(price)
+    else:
+        # 如果你手动指定了 base_price，也重新计算上下边界
+        G["upper_bound"] = G["base_price"] * (1 + G["grid_step"] * G["grid_num"])
+        G["lower_bound"] = G["base_price"] * (1 - G["grid_step"] * G["grid_num"])
+        G["stop_loss_line"] = G["lower_bound"] * (1 - G["stop_loss_ratio"])
+        G["last_grid_index"] = calc_grid_index(price)
+        G["paused"] = False
+        log("使用手动中轴价格初始化，base_price=%.3f" % G["base_price"])
+
+
+def handlebar(C):
+    """
+    行情驱动函数
+    历史K线逐根执行；盘中会被tick反复驱动
+    """
+    # 只在每根新K线第一次触发时执行，避免同一根K线内重复下单
+    if not C.is_new_bar():
+        return
+
+    if G["paused"]:
+        return
+
+    price = get_now_price(C, G["stock"])
+    if price is None:
+        log("未取到最新价，跳过")
+        return
+
+    # ===== 风控1：突破上边界，全部卖出并暂停 =====
+    if price >= G["upper_bound"]:
+        log("价格 %.3f >= 上边界 %.3f，执行清仓并暂停" % (price, G["upper_bound"]))
+        sell_all(C, G["stock"])
+        G["paused"] = True
+        return
+
+    # ===== 风控2：跌破止损线，全部卖出并暂停 =====
+    if price <= G["stop_loss_line"]:
+        log("价格 %.3f <= 止损线 %.3f，执行止损并暂停" % (price, G["stop_loss_line"]))
+        sell_all(C, G["stock"])
+        G["paused"] = True
+        return
+
+    # ===== 如果跌破下边界但还没到止损线，暂停继续加仓 =====
+    if price < G["lower_bound"]:
+        log("价格 %.3f < 下边界 %.3f，暂停加仓观察" % (price, G["lower_bound"]))
+        return
+
+    current_grid_index = calc_grid_index(price)
+    last_grid_index = G["last_grid_index"]
+
+    # 没跨格，不操作
+    if current_grid_index == last_grid_index:
+        return
+
+    # ===== 向下跨格：买入 =====
+    if current_grid_index < last_grid_index:
+        step_count = last_grid_index - current_grid_index
+        log("价格下行，跨过 %d 格，准备分步买入" % step_count)
+
+        for _ in range(step_count):
+            current_pos = get_position_volume(G["account_id"], G["stock"])
+            if current_pos + G["trade_unit"] > G["max_position"]:
+                log("达到最大持仓限制，停止买入")
+                break
+
+            cash = get_available_cash(G["account_id"])
+            if cash < price * G["trade_unit"]:
+                log("可用资金不足，停止买入")
+                break
+
+            buy_stock(C, G["stock"], G["trade_unit"])
+
+    # ===== 向上跨格：卖出 =====
+    elif current_grid_index > last_grid_index:
+        step_count = current_grid_index - last_grid_index
+        log("价格上行，跨过 %d 格，准备分步卖出" % step_count)
+
+        for _ in range(step_count):
+            current_pos = get_position_volume(G["account_id"], G["stock"])
+            if current_pos < G["trade_unit"]:
+                log("持仓不足，停止卖出")
+                break
+
+            sell_stock(C, G["stock"], G["trade_unit"])
+
+    # 更新网格位置
+    G["last_grid_index"] = current_grid_index
+    log("当前价格=%.3f，当前网格=%d" % (price, current_grid_index))
+
+
+def stop(C):
+    log("策略停止")
